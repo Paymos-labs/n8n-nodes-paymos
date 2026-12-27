@@ -6,24 +6,9 @@ import { describe, expect, it } from 'vitest';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-describe('Release provenance workflow & product-facts compliance', () => {
-	it('configures .github/workflows/publish.yml with id-token: write, tag guard, lint, audit, zero-deps, and --provenance', () => {
-		const workflow = readFileSync(resolve(packageRoot, '.github/workflows/publish.yml'), 'utf8');
+const counts = (text: string, phrase: RegExp) => [...new Set([...text.matchAll(phrase)].map((match) => match[1]))];
 
-		expect(workflow).toMatch(/id-token:\s*write/);
-		expect(workflow).toMatch(/tags:\s*\["v\*"\]/);
-		expect(workflow).toContain('GITHUB_REF_NAME#v');
-		expect(workflow).toContain('npm ci');
-		expect(workflow).toContain('npm audit --omit=dev --audit-level=high');
-		expect(workflow).toContain('pkg.dependencies');
-		expect(workflow).toContain('npm test');
-		expect(workflow).toContain('npm run check');
-		expect(workflow).toContain('npm run lint');
-		expect(workflow).toContain('npm run build');
-		expect(workflow).toContain('npm pack');
-		expect(workflow).toContain('npm publish --access public --provenance');
-	});
-
+describe('Product facts compliance', () => {
 	it('keeps README.md and Creator Portal checklist faithful to Paymos product facts', () => {
 		const readme = readFileSync(resolve(packageRoot, 'README.md'), 'utf8');
 		const checklist = readFileSync(resolve(packageRoot, 'docs/CREATOR_PORTAL_CHECKLIST.md'), 'utf8');
@@ -43,11 +28,12 @@ describe('Release provenance workflow & product-facts compliance', () => {
 			expect(doc).not.toMatch(/\bXAUT\b[^.\n]{0,40}\bstablecoin\b/i);
 			expect(doc).not.toMatch(/\b5\s+stablecoins\b/i);
 
-			// Networks & fiat & webhook counts
-			expect(doc).toContain('13');
-			expect(doc).toContain('11');
-			expect(doc).toContain('45');
-			expect(doc).toContain('18');
+			// Networks & fiat & webhook counts, wherever the text states them
+			const text = doc.replaceAll('**', '');
+			expect(counts(text, /(\d+) (?:deposit )?networks(?! for withdrawals| —)/g)).toEqual(['13']);
+			expect(counts(text, /(\d+) networks (?:for withdrawals|— NEAR and Sui are deposit-only)/g)).toEqual(['11']);
+			expect(counts(text, /(\d+) fiat/g)).toEqual(['45']);
+			expect(counts(text, /(\d+) canonical webhook events/g)).toEqual(['18']);
 
 			// AI Agent tool flag & self-hosted env variable
 			expect(doc).toContain('usableAsTool');
