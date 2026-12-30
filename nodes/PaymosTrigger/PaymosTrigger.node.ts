@@ -16,8 +16,10 @@ import {
 } from '../../src/crypto/webhooks';
 import {
 	runPaymosApiCredentialTest,
+	validatePaymentApiCredentials,
 	validateWebhookSecret,
 	type PaymosApiCredentials,
+	type ValidatedPaymosCredentials,
 } from '../../src/transport/PaymosTransport';
 
 export const PAYMOS_CANONICAL_WEBHOOK_EVENTS = [
@@ -54,12 +56,35 @@ const INVALID_WEBHOOK_SIGNATURE_PROBLEM = {
 	code: 'webhook_signature_invalid',
 } as const;
 
+const INVALID_WEBHOOK_PAYLOAD_PROBLEM = {
+	type: 'about:blank',
+	title: 'Bad Request',
+	status: 400,
+	detail: 'Invalid webhook payload.',
+	code: 'webhook_payload_invalid',
+} as const;
+
+const WEBHOOK_ENVIRONMENT_MISMATCH_PROBLEM = {
+	type: 'about:blank',
+	title: 'Forbidden',
+	status: 403,
+	detail: 'Webhook event environment does not match configured Paymos API credentials.',
+	code: 'environment_mismatch',
+} as const;
+
+function rejectWebhookProblem(
+	res: ReturnType<IWebhookFunctions['getResponseObject']>,
+	problem: { readonly status: number; readonly [key: string]: unknown },
+): IWebhookResponseData {
+	res.setHeader?.('Content-Type', 'application/problem+json');
+	res.status(problem.status).json(problem);
+	return { noWebhookResponse: true };
+}
+
 function rejectInvalidWebhookSignature(
 	res: ReturnType<IWebhookFunctions['getResponseObject']>,
 ): IWebhookResponseData {
-	res.setHeader?.('Content-Type', 'application/problem+json');
-	res.status(401).json(INVALID_WEBHOOK_SIGNATURE_PROBLEM);
-	return { noWebhookResponse: true };
+	return rejectWebhookProblem(res, INVALID_WEBHOOK_SIGNATURE_PROBLEM);
 }
 
 function readSignatureHeader(
@@ -255,11 +280,13 @@ export class PaymosTrigger implements INodeType {
 		default: {
 			async checkExists(this: IHookFunctions): Promise<boolean> {
 				const credentials = (await this.getCredentials('paymosApi')) as Partial<PaymosApiCredentials>;
+				validatePaymentApiCredentials(credentials);
 				validateWebhookSecret(credentials);
 				return true;
 			},
 			async create(this: IHookFunctions): Promise<boolean> {
 				const credentials = (await this.getCredentials('paymosApi')) as Partial<PaymosApiCredentials>;
+				validatePaymentApiCredentials(credentials);
 				validateWebhookSecret(credentials);
 				return true;
 			},
@@ -273,9 +300,11 @@ export class PaymosTrigger implements INodeType {
 		const req = this.getRequestObject() as unknown as RawBodyRequest;
 		const res = this.getResponseObject();
 
+		let validatedCredentials: ValidatedPaymosCredentials;
 		let webhookSecret: string;
 		try {
 			const credentials = (await this.getCredentials('paymosApi')) as Partial<PaymosApiCredentials>;
+			validatedCredentials = validatePaymentApiCredentials(credentials);
 			webhookSecret = validateWebhookSecret(credentials);
 		} catch {
 			return rejectInvalidWebhookSignature(res);
@@ -299,6 +328,14 @@ export class PaymosTrigger implements INodeType {
 			event = parseWebhookEvent<IDataObject>(rawBody, signatureHeader, webhookSecret, toleranceSeconds);
 		} catch {
 			return rejectInvalidWebhookSignature(res);
+		}
+
+		const eventIsTest = event.data.is_test;
+		if (typeof eventIsTest !== 'boolean') {
+			return rejectWebhookProblem(res, INVALID_WEBHOOK_PAYLOAD_PROBLEM);
+		}
+		if (eventIsTest !== (validatedCredentials.environment === 'sandbox')) {
+			return rejectWebhookProblem(res, WEBHOOK_ENVIRONMENT_MISMATCH_PROBLEM);
 		}
 
 		const subscribedEvents = this.getNodeParameter('events', []) as string[];

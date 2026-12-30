@@ -10,9 +10,20 @@ import type {
 } from 'n8n-workflow';
 import { canonicalizeQuery, signRequest, type QueryParams } from '../src/crypto/signing';
 import {
+	normalizeBaseUrl,
 	PAYMOS_N8N_USER_AGENT,
 	validatePaymentApiCredentials,
 } from '../src/transport/PaymosTransport';
+
+function hasControlChars(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) {
+			return true;
+		}
+	}
+	return false;
+}
 
 export class PaymosApi implements ICredentialType {
 	name = 'paymosApi';
@@ -82,21 +93,147 @@ export class PaymosApi implements ICredentialType {
 			secretKey: String(credentials.secretKey ?? ''),
 			webhookSecret:
 				credentials.webhookSecret === undefined ? undefined : String(credentials.webhookSecret),
-			baseUrl: credentials.baseUrl === undefined ? undefined : String(credentials.baseUrl),
+			baseUrl:
+				credentials.baseUrl === undefined || credentials.baseUrl === null
+					? undefined
+					: String(credentials.baseUrl),
 		});
 
+		const allowedBase = new URL(validated.baseUrl);
+		if (
+			allowedBase.protocol !== 'https:' ||
+			allowedBase.username !== '' ||
+			allowedBase.password !== '' ||
+			allowedBase.port !== '' ||
+			allowedBase.pathname !== '/' ||
+			allowedBase.search !== '' ||
+			allowedBase.hash !== ''
+		) {
+			throw new Error('Paymos API Base URL must be an HTTPS Paymos origin without userinfo.');
+		}
+
+		if (typeof requestOptions.baseURL === 'string' && requestOptions.baseURL !== '') {
+			if (hasControlChars(requestOptions.baseURL)) {
+				throw new Error('Paymos API request baseURL must not contain control characters.');
+			}
+			const rawBaseUrl = requestOptions.baseURL.trim();
+			if (rawBaseUrl !== '') {
+				if (
+					rawBaseUrl.startsWith('//') ||
+					rawBaseUrl.startsWith('\\\\') ||
+					rawBaseUrl.startsWith('/\\') ||
+					rawBaseUrl.startsWith('\\/')
+				) {
+					throw new Error('Protocol-relative base URLs are not allowed for Paymos API requests.');
+				}
+				if (rawBaseUrl.includes('\\')) {
+					throw new Error('Paymos API request baseURL must not contain backslashes.');
+				}
+				let parsedRequestBase: URL;
+				try {
+					parsedRequestBase = new URL(rawBaseUrl);
+				} catch {
+					throw new Error('Paymos API request baseURL is not a valid URL.');
+				}
+				if (parsedRequestBase.protocol !== 'https:') {
+					throw new Error('Paymos API request baseURL must use HTTPS.');
+				}
+				if (
+					parsedRequestBase.username !== '' ||
+					parsedRequestBase.password !== '' ||
+					/^https?:\/\/[^/?#]*@/i.test(rawBaseUrl)
+				) {
+					throw new Error('Paymos API request baseURL must not contain userinfo.');
+				}
+				if (parsedRequestBase.origin !== allowedBase.origin) {
+					throw new Error(
+						'Paymos API request baseURL origin does not match the configured Paymos API Base URL.',
+					);
+				}
+				if (normalizeBaseUrl(rawBaseUrl) !== allowedBase.origin) {
+					throw new Error(
+						'Paymos API request baseURL origin does not match the configured Paymos API Base URL.',
+					);
+				}
+			}
+		}
+
 		const method = (requestOptions.method ?? 'GET').toUpperCase();
-		const rawUrl = typeof requestOptions.url === 'string' ? requestOptions.url : '/v1/invoices';
+		const rawUrlInput =
+			typeof requestOptions.url === 'string' ? requestOptions.url : '/v1/invoices';
+		if (hasControlChars(rawUrlInput)) {
+			throw new Error('Paymos API request URL must not contain control characters.');
+		}
+		const rawUrl = rawUrlInput.trim();
+		if (rawUrl === '') {
+			throw new Error('Paymos API request URL is required.');
+		}
+		if (
+			rawUrl.startsWith('//') ||
+			rawUrl.startsWith('\\\\') ||
+			rawUrl.startsWith('/\\') ||
+			rawUrl.startsWith('\\/')
+		) {
+			throw new Error('Protocol-relative URLs are not allowed for Paymos API requests.');
+		}
+		if (rawUrl.includes('\\')) {
+			throw new Error('Paymos API request URL must not contain backslashes.');
+		}
+
+		const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(rawUrl);
 		const isAbsolute = /^https?:\/\//i.test(rawUrl);
+		if (hasScheme && !isAbsolute) {
+			throw new Error('Paymos API request URL must use HTTPS.');
+		}
+
 		let originPrefix = '';
 		let path: string;
 		let inlineQuery: string | undefined;
 		if (isAbsolute) {
-			const parsedUrl = new URL(rawUrl);
-			originPrefix = parsedUrl.origin;
+			let parsedUrl: URL;
+			try {
+				parsedUrl = new URL(rawUrl);
+			} catch {
+				throw new Error('Paymos API request URL is not a valid URL.');
+			}
+			if (parsedUrl.protocol !== 'https:') {
+				throw new Error('Paymos API request URL must use HTTPS.');
+			}
+			if (
+				parsedUrl.username !== '' ||
+				parsedUrl.password !== '' ||
+				/^https?:\/\/[^/?#]*@/i.test(rawUrl)
+			) {
+				throw new Error('Paymos API request URL must not contain userinfo.');
+			}
+			if (parsedUrl.hostname.endsWith('.')) {
+				throw new Error('Paymos API request URL host must not have a trailing dot.');
+			}
+			if (parsedUrl.origin !== allowedBase.origin) {
+				throw new Error(
+					'Paymos API request URL origin does not match the configured Paymos API Base URL.',
+				);
+			}
+			originPrefix = allowedBase.origin;
 			path = parsedUrl.pathname || '/';
 			inlineQuery = parsedUrl.search ? parsedUrl.search.slice(1) : undefined;
 		} else {
+			let resolvedUrl: URL;
+			try {
+				resolvedUrl = new URL(rawUrl, `${allowedBase.origin}/`);
+			} catch {
+				throw new Error('Paymos API request URL is not a valid URL.');
+			}
+			if (
+				resolvedUrl.protocol !== 'https:' ||
+				resolvedUrl.username !== '' ||
+				resolvedUrl.password !== '' ||
+				resolvedUrl.origin !== allowedBase.origin
+			) {
+				throw new Error(
+					'Paymos API request URL must stay on the configured Paymos API Base URL origin without userinfo.',
+				);
+			}
 			const withoutHash = rawUrl.split('#')[0] ?? rawUrl;
 			const queryIdx = withoutHash.indexOf('?');
 			const pathPart = queryIdx === -1 ? withoutHash : withoutHash.slice(0, queryIdx);
@@ -167,8 +304,12 @@ export class PaymosApi implements ICredentialType {
 			url: isAbsolute ? `${originPrefix}${path}${canonicalQuery}` : `${path}${canonicalQuery}`,
 			qs: undefined,
 			headers,
+			disableFollowRedirect: true,
+			sendCredentialsOnCrossOriginRedirect: false,
 		};
-		if (!isAbsolute) {
+		if (isAbsolute) {
+			nextOptions.baseURL = undefined;
+		} else {
 			nextOptions.baseURL = validated.baseUrl;
 		}
 		if (replaceBody) {

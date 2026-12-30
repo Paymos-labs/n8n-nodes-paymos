@@ -25,7 +25,31 @@ function rfc3986(value: string): string {
 	);
 }
 
+const DISALLOWED_PATH_SEGMENT_RE = /[/\\?#%\s]/;
+
+function hasControlChars(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) {
+			return true;
+		}
+	}
+	return false;
+}
+
 export function encodePathSegment(value: string): string {
+	if (
+		typeof value !== 'string' ||
+		value.length === 0 ||
+		value === '.' ||
+		value === '..' ||
+		DISALLOWED_PATH_SEGMENT_RE.test(value) ||
+		hasControlChars(value)
+	) {
+		throw new TypeError(
+			'Invalid Paymos path segment: must be non-empty and must not be "." or ".." or contain "/", "\\", "?", "#", "%", whitespace, or control characters.',
+		);
+	}
 	return rfc3986(value);
 }
 

@@ -10,7 +10,7 @@ import {
 import { canonicalizeQuery, signRequest, type QueryParams } from '../crypto/signing';
 
 export const PAYMOS_DEFAULT_BASE_URL = 'https://api.paymos.io';
-export const PAYMOS_N8N_USER_AGENT = 'paymos-n8n/0.3.0';
+export const PAYMOS_N8N_USER_AGENT = 'paymos-n8n/0.3.1';
 export const PAYMOS_MAX_PAGE_LIMIT = 100;
 export const PAYMOS_DEFAULT_PAGE_LIMIT = 20;
 export const PAYMOS_DEFAULT_MAX_PAGES = 100;
@@ -64,12 +64,17 @@ export interface PaymosHttpContext {
 	};
 }
 
+export interface PaymosBaseUrlValidationOptions {
+	allowLoopbackHttp?: boolean;
+}
+
 export interface PaymosRequestOptions {
 	method: Extract<IHttpRequestMethods, 'GET' | 'POST'>;
 	path: string;
 	query?: QueryParams;
 	body?: IDataObject;
 	requireSandbox?: boolean;
+	allowLoopbackHttp?: boolean;
 	maxRetries?: number;
 	baseDelayMs?: number;
 	sleep?: (ms: number) => Promise<void>;
@@ -82,6 +87,7 @@ export interface PaymosPaginateOptions {
 	returnAll: boolean;
 	limit?: number;
 	maxPages?: number;
+	allowLoopbackHttp?: boolean;
 	maxRetries?: number;
 	baseDelayMs?: number;
 	sleep?: (ms: number) => Promise<void>;
@@ -133,23 +139,138 @@ function parseProblemDetails(rawBody: string): PaymosProblemDetails | null {
 	}
 }
 
-function normalizeBaseUrl(rawValue: string): string {
+const PAYMOS_SUBDOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.paymos\.io$/;
+
+function hasControlChars(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function hasNonPrintableAscii(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code < 0x21 || code > 0x7e) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isAllowedPaymosHost(hostname: string): boolean {
+	return hostname === 'paymos.io' || PAYMOS_SUBDOMAIN_RE.test(hostname);
+}
+
+function isLoopbackHost(hostname: string): boolean {
+	return (
+		hostname === 'localhost' ||
+		hostname === '127.0.0.1' ||
+		hostname === '::1' ||
+		hostname === '[::1]'
+	);
+}
+
+export function normalizeBaseUrl(
+	rawValue: string,
+	options?: PaymosBaseUrlValidationOptions,
+): string {
+	if (options !== undefined) {
+		if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+			throw new TypeError('Paymos baseUrl validation options must be an object.');
+		}
+		if (
+			options.allowLoopbackHttp !== undefined &&
+			typeof options.allowLoopbackHttp !== 'boolean'
+		) {
+			throw new TypeError('allowLoopbackHttp must be a boolean.');
+		}
+	}
+
+	if (typeof rawValue !== 'string' || rawValue.length === 0) {
+		throw new Error('Paymos API Base URL is not a valid URL.');
+	}
+	if (hasControlChars(rawValue)) {
+		throw new Error('Paymos API Base URL must not contain control characters.');
+	}
+	if (/\s/.test(rawValue)) {
+		throw new Error('Paymos API Base URL must not contain whitespace.');
+	}
+	if (hasNonPrintableAscii(rawValue)) {
+		throw new Error('Paymos API Base URL must contain only ASCII characters.');
+	}
+	if (rawValue.includes('\\')) {
+		throw new Error('Paymos API Base URL must not contain backslashes.');
+	}
+	if (rawValue.includes('?') || rawValue.includes('#')) {
+		throw new Error('Paymos API Base URL must not contain a query string or fragment.');
+	}
+	if (rawValue.includes('%')) {
+		throw new Error('Paymos API Base URL must not contain percent-encoded characters.');
+	}
+
+	const schemeEnd = rawValue.indexOf('://');
+	if (schemeEnd === -1) {
+		throw new Error('Paymos API Base URL is not a valid URL.');
+	}
+	const afterScheme = rawValue.slice(schemeEnd + 3);
+	const firstSlash = afterScheme.indexOf('/');
+	if (firstSlash !== -1 && afterScheme.slice(firstSlash) !== '/') {
+		throw new Error('Paymos API Base URL must not contain a path.');
+	}
+
 	let parsed: URL;
 	try {
 		parsed = new URL(rawValue);
 	} catch {
 		throw new Error('Paymos API Base URL is not a valid URL.');
 	}
-	const host = parsed.hostname.toLowerCase();
-	const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-	if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-		throw new Error('Paymos API Base URL must use HTTPS (HTTP is allowed only for loopback tests).');
+	if (
+		parsed.username !== '' ||
+		parsed.password !== '' ||
+		/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\/[^/?#]*@/.test(rawValue)
+	) {
+		throw new Error('Paymos API Base URL must not contain userinfo.');
 	}
-	return rawValue.endsWith('/') ? rawValue.slice(0, -1) : rawValue;
+	if (parsed.pathname !== '/') {
+		throw new Error('Paymos API Base URL must not contain a path.');
+	}
+	if (parsed.search !== '' || parsed.hash !== '') {
+		throw new Error('Paymos API Base URL must not contain a query string or fragment.');
+	}
+
+	const host = parsed.hostname.toLowerCase();
+	if (host === '' || host.endsWith('.')) {
+		throw new Error('Paymos API Base URL host must not have a trailing dot.');
+	}
+
+	if (parsed.protocol === 'https:') {
+		if (parsed.port !== '') {
+			throw new Error('Paymos API Base URL must not specify a custom port.');
+		}
+		if (!isAllowedPaymosHost(host)) {
+			throw new Error(
+				'Paymos API Base URL host must be paymos.io or a valid <label>.paymos.io subdomain.',
+			);
+		}
+		return parsed.origin;
+	}
+
+	if (options?.allowLoopbackHttp === true && parsed.protocol === 'http:' && isLoopbackHost(host)) {
+		return parsed.origin;
+	}
+
+	throw new Error(
+		'Paymos API Base URL must use HTTPS on https://paymos.io or https://<subdomain>.paymos.io.',
+	);
 }
 
 export function validatePaymentApiCredentials(
 	raw: Partial<PaymosApiCredentials> | undefined,
+	options?: PaymosBaseUrlValidationOptions,
 ): ValidatedPaymosCredentials {
 	if (!raw || typeof raw !== 'object') {
 		throw new Error('Paymos API credentials are required.');
@@ -158,7 +279,17 @@ export function validatePaymentApiCredentials(
 	const publicKey = String(raw.publicKey ?? '').trim();
 	const secretKey = String(raw.secretKey ?? '').trim();
 	const webhookSecret = String(raw.webhookSecret ?? '').trim();
-	const rawBaseUrl = String(raw.baseUrl ?? PAYMOS_DEFAULT_BASE_URL).trim() || PAYMOS_DEFAULT_BASE_URL;
+	let rawBaseUrl = PAYMOS_DEFAULT_BASE_URL;
+	if (raw.baseUrl !== undefined && raw.baseUrl !== null) {
+		const baseUrlInput = String(raw.baseUrl);
+		if (hasControlChars(baseUrlInput)) {
+			throw new Error('Paymos API Base URL must not contain control characters.');
+		}
+		const trimmedBaseUrl = baseUrlInput.trim();
+		if (trimmedBaseUrl !== '') {
+			rawBaseUrl = trimmedBaseUrl;
+		}
+	}
 
 	if (!publicKey) {
 		throw new Error('Paymos Public Key is required (expected pk_live_... or pk_test_...).');
@@ -184,7 +315,7 @@ export function validatePaymentApiCredentials(
 		throw new Error('Paymos Secret Key is required.');
 	}
 
-	const baseUrl = normalizeBaseUrl(rawBaseUrl);
+	const baseUrl = normalizeBaseUrl(rawBaseUrl, options);
 
 	return {
 		publicKey,
@@ -195,11 +326,21 @@ export function validatePaymentApiCredentials(
 	};
 }
 
-export function validateWebhookSecret(raw: Partial<PaymosApiCredentials> | undefined): string {
-	const secret = String(raw?.webhookSecret ?? '').trim();
+export function validateWebhookSecret(
+	raw: Partial<PaymosApiCredentials> | undefined,
+	options?: PaymosBaseUrlValidationOptions,
+): string {
+	const creds = validatePaymentApiCredentials(raw, options);
+	const secret = creds.webhookSecret;
+	const expectedPrefix = creds.environment === 'sandbox' ? 'whsec_test_' : 'whsec_live_';
 	if (!secret || !secret.startsWith('whsec_')) {
 		throw new Error(
-			'Paymos Trigger requires a Webhook Signing Secret (whsec_...) in your Paymos API credentials. Add this node webhook URL in Paymos Dashboard → Developer → Webhooks and paste the generated whsec_ secret.',
+			`Paymos Trigger requires a Webhook Signing Secret (${expectedPrefix}...) in your Paymos API credentials. Add this node webhook URL in Paymos Dashboard → Developer → Webhooks and paste the generated ${expectedPrefix} secret.`,
+		);
+	}
+	if (!secret.startsWith(expectedPrefix) || secret.length <= expectedPrefix.length) {
+		throw new Error(
+			`Paymos Webhook Signing Secret environment mismatch: ${creds.environment} credentials require a secret starting with ${expectedPrefix}.`,
 		);
 	}
 	return secret;
@@ -289,7 +430,12 @@ export async function paymosApiRequest<T = IDataObject>(
 	rawCredentials: Partial<PaymosApiCredentials>,
 	options: PaymosRequestOptions,
 ): Promise<T> {
-	const creds = validatePaymentApiCredentials(rawCredentials);
+	const creds = validatePaymentApiCredentials(
+		rawCredentials,
+		options.allowLoopbackHttp !== undefined
+			? { allowLoopbackHttp: options.allowLoopbackHttp }
+			: undefined,
+	);
 	const method = options.method.toUpperCase() as 'GET' | 'POST';
 
 	if ((options.requireSandbox || options.path.startsWith('/v1/sandbox/')) && creds.environment !== 'sandbox') {
@@ -303,7 +449,7 @@ export async function paymosApiRequest<T = IDataObject>(
 	const url = `${creds.baseUrl}${options.path}${queryString}`;
 
 	const isGet = method === 'GET';
-	const maxRetries = isGet ? (options.maxRetries ?? PAYMOS_DEFAULT_MAX_RETRIES) : 0;
+	const maxRetries = options.maxRetries ?? PAYMOS_DEFAULT_MAX_RETRIES;
 	const baseDelayMs = options.baseDelayMs ?? PAYMOS_DEFAULT_BASE_DELAY_MS;
 	const wait = options.sleep ?? n8nSleep;
 	const now = options.now ?? (() => Date.now());
@@ -339,6 +485,8 @@ export async function paymosApiRequest<T = IDataObject>(
 			json: false,
 			returnFullResponse: true,
 			ignoreHttpStatusErrors: true,
+			disableFollowRedirect: true,
+			sendCredentialsOnCrossOriginRedirect: false,
 		};
 		if (bodyString !== '') {
 			requestOptions.body = bodyString;
@@ -352,7 +500,10 @@ export async function paymosApiRequest<T = IDataObject>(
 			}
 
 			const { statusCode, headers: responseHeaders, body } = response;
-			if ((statusCode === 429 || (statusCode >= 500 && statusCode <= 599)) && isGet && attempt < maxRetries) {
+			if (
+				(statusCode === 429 || (isGet && statusCode >= 500 && statusCode <= 599)) &&
+				attempt < maxRetries
+			) {
 				const retryAfter = parseRetryAfterMs(normalizeHeaderLookup(responseHeaders, 'retry-after'), now());
 				const backoff = baseDelayMs * 2 ** attempt;
 				const delayMs = Math.min(Math.max(backoff, retryAfter ?? 0), PAYMOS_MAX_RETRY_DELAY_MS);
@@ -448,6 +599,7 @@ export async function paymosApiPaginate<T = IDataObject>(
 			method: 'GET',
 			path: options.path,
 			query: pageQuery,
+			allowLoopbackHttp: options.allowLoopbackHttp,
 			maxRetries: options.maxRetries,
 			baseDelayMs: options.baseDelayMs,
 			sleep: options.sleep,
@@ -512,6 +664,9 @@ export async function runPaymosApiCredentialTest(
 						resolveWithFullResponse: true,
 						simple: false,
 						json: false,
+						followRedirect: false,
+						followAllRedirects: false,
+						sendCredentialsOnCrossOriginRedirect: false,
 					});
 					return raw;
 				}

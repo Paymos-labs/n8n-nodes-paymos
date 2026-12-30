@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-paymos",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Official n8n community node for Paymos: accept stablecoin (USDT, USDC, USD1, DAI) and gold-backed XAUT payments across 13 networks, manage Payment Channels and refunds, and verify Paymos webhooks.",
   "keywords": [
     "n8n-community-node-package",
@@ -61,6 +61,9 @@
     "n8n-workflow": "2.16.0",
     "typescript": "^5.8.0",
     "vitest": "^3.2.4"
+  },
+  "overrides": {
+    "handlebars": ">=4.7.9"
   },
   "publishConfig": {
     "access": "public",

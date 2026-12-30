@@ -394,7 +394,7 @@ describe('Paymos action node', () => {
 		expect(output[0][0].json).toEqual(quietBlockedPage);
 	});
 
-	it('retries 429/5xx strictly for GET (honoring Retry-After) and never retries POST mutations', async () => {
+	it('retries 429 for GET and POST (honoring Retry-After) while keeping 5xx and transport errors strictly GET-only (C8-08)', async () => {
 		const sleepMock = vi.fn().mockResolvedValue(undefined);
 		const getHttp = vi
 			.fn()
@@ -429,16 +429,55 @@ describe('Paymos action node', () => {
 		expect(getHttp).toHaveBeenCalledTimes(3);
 		expect(sleepMock).toHaveBeenNthCalledWith(1, 1000);
 		expect(sleepMock).toHaveBeenNthCalledWith(2, 20);
+		// C8-03: transport disables redirects and cross-origin credential forwarding
+		expect(getHttp.mock.calls[0]?.[0]).toMatchObject({
+			disableFollowRedirect: true,
+			sendCredentialsOnCrossOriginRedirect: false,
+		});
 
-		// POST must NOT retry on 429 or 500
-		const postHttp = vi.fn().mockResolvedValue({
+		// C8-08: POST retries 429 (honoring Retry-After) per sdk-conformance/contract.json
+		sleepMock.mockClear();
+		const post429Http = vi
+			.fn()
+			.mockResolvedValueOnce({
+				statusCode: 429,
+				headers: { 'Retry-After': '2' },
+				body: JSON.stringify({ status: 429, detail: 'Rate limit exceeded', code: 'rate_limit' }),
+			})
+			.mockResolvedValueOnce({
+				statusCode: 201,
+				headers: {},
+				body: JSON.stringify({ invoice_id: 'inv_post_retry' }),
+			});
+		const postRes = await paymosApiRequest<IDataObject>(
+			{ helpers: { httpRequest: post429Http } } as PaymosHttpContext,
+			sandboxCredentials,
+			{
+				method: 'POST',
+				path: '/v1/invoices',
+				body: { project_id: 'prj_1', amount: '10.00', currency: 'USD', external_order_id: 'o429' },
+				maxRetries: 2,
+				baseDelayMs: 10,
+				sleep: sleepMock,
+			},
+		);
+		expect(postRes.invoice_id).toBe('inv_post_retry');
+		expect(post429Http).toHaveBeenCalledTimes(2);
+		expect(sleepMock).toHaveBeenCalledWith(2000);
+		expect(post429Http.mock.calls[0]?.[0]).toMatchObject({
+			disableFollowRedirect: true,
+			sendCredentialsOnCrossOriginRedirect: false,
+		});
+
+		// POST must NOT retry on 5xx
+		const post500Http = vi.fn().mockResolvedValue({
 			statusCode: 500,
 			headers: {},
 			body: JSON.stringify({ status: 500, detail: 'Internal error', code: 'internal_error' }),
 		});
 		await expect(
 			paymosApiRequest(
-				{ helpers: { httpRequest: postHttp } } as PaymosHttpContext,
+				{ helpers: { httpRequest: post500Http } } as PaymosHttpContext,
 				sandboxCredentials,
 				{
 					method: 'POST',
@@ -448,7 +487,23 @@ describe('Paymos action node', () => {
 				},
 			),
 		).rejects.toThrow(/Paymos API 500/);
-		expect(postHttp).toHaveBeenCalledTimes(1);
+		expect(post500Http).toHaveBeenCalledTimes(1);
+
+		// POST must NOT retry on transport errors
+		const postNetErrHttp = vi.fn().mockRejectedValue(new Error('socket hang up'));
+		await expect(
+			paymosApiRequest(
+				{ helpers: { httpRequest: postNetErrHttp } } as PaymosHttpContext,
+				sandboxCredentials,
+				{
+					method: 'POST',
+					path: '/v1/invoices',
+					body: { project_id: 'prj_1', amount: '10.00', currency: 'USD', external_order_id: 'o_net' },
+					sleep: sleepMock,
+				},
+			),
+		).rejects.toThrow(/socket hang up/);
+		expect(postNetErrHttp).toHaveBeenCalledTimes(1);
 	});
 
 	it('returns structured error items with pairedItem when continueOnFail() is enabled', async () => {
@@ -874,5 +929,167 @@ describe('Paymos action node', () => {
 				}),
 			),
 		).rejects.toBeInstanceOf(NodeOperationError);
+	});
+
+	it('enforces Paymos origin allowlist, explicit test-only loopback opt-in, and 3xx fail-closed handling (R8-A3-01)', async () => {
+		const loopbackCreds: PaymosApiCredentials = {
+			publicKey: 'pk_test_demo_key',
+			secretKey: 'sk_test_demo_secret',
+			baseUrl: 'http://127.0.0.1:5000/',
+		};
+		const externalCreds: PaymosApiCredentials = {
+			publicKey: 'pk_live_demo_key',
+			secretKey: 'sk_live_demo_secret',
+			baseUrl: 'https://evil.example',
+		};
+
+		// Loopback & external hosts are rejected by default before any HTTP call
+		const defaultHttp = vi.fn();
+		await expect(
+			paymosApiRequest({ helpers: { httpRequest: defaultHttp } } as PaymosHttpContext, loopbackCreds, {
+				method: 'GET',
+				path: '/v1/invoices',
+			}),
+		).rejects.toThrow(/must use HTTPS/);
+		await expect(
+			paymosApiRequest({ helpers: { httpRequest: defaultHttp } } as PaymosHttpContext, externalCreds, {
+				method: 'GET',
+				path: '/v1/invoices',
+			}),
+		).rejects.toThrow(/paymos\.io/);
+		expect(defaultHttp).not.toHaveBeenCalled();
+
+		// Loopback HTTP works ONLY with explicit non-credential allowLoopbackHttp: true
+		const loopbackHttp = vi.fn().mockResolvedValue({
+			statusCode: 200,
+			headers: {},
+			body: JSON.stringify({ items: [] }),
+		});
+		const loopbackRes = await paymosApiRequest<IDataObject>(
+			{ helpers: { httpRequest: loopbackHttp } } as PaymosHttpContext,
+			loopbackCreds,
+			{
+				method: 'GET',
+				path: '/v1/invoices',
+				allowLoopbackHttp: true,
+			},
+		);
+		expect(loopbackRes).toEqual({ items: [] });
+		expect((loopbackHttp.mock.calls[0]?.[0] as { url: string }).url).toBe(
+			'http://127.0.0.1:5000/v1/invoices',
+		);
+
+		// Paymos node execution never enables loopback HTTP and rejects untrusted baseUrls with 0 HTTP calls
+		const node = new Paymos();
+		const nodeHttp = vi.fn();
+		for (const badBaseUrl of [
+			'http://127.0.0.1:5000',
+			'https://evil.example',
+			'https://api.paymos.io/v1',
+			'https://api.paymos.io.',
+		]) {
+			await expect(
+				node.execute.call(
+					createExecuteContext({
+						credentials: { ...sandboxCredentials, baseUrl: badBaseUrl },
+						httpRequest: nodeHttp,
+						params: { resource: 'invoice', operation: 'get', invoiceId: 'inv_1' },
+					}),
+				),
+				badBaseUrl,
+			).rejects.toBeInstanceOf(NodeOperationError);
+		}
+		expect(nodeHttp).not.toHaveBeenCalled();
+
+		// 3xx redirects fail closed with PaymosApiError and zero retries
+		const redirectHttp = vi.fn().mockResolvedValue({
+			statusCode: 302,
+			headers: { location: 'https://evil.example/steal' },
+			body: '',
+		});
+		await expect(
+			paymosApiRequest(
+				{ helpers: { httpRequest: redirectHttp } } as PaymosHttpContext,
+				sandboxCredentials,
+				{
+					method: 'GET',
+					path: '/v1/invoices/inv_1',
+					maxRetries: 2,
+				},
+			),
+		).rejects.toThrow(/Paymos API 302/);
+		expect(redirectHttp).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects dot-segments, path delimiters, percent-encoding, whitespace, and control chars in ID operations before HTTP (R8-A3-02)', async () => {
+		const node = new Paymos();
+		const maliciousIds = [
+			'.',
+			'..',
+			'../withdrawals',
+			'inv/1',
+			'inv\\1',
+			'inv_1?admin=1',
+			'inv_1#frag',
+			'inv%2e%2e',
+			'inv 1',
+			'inv\n1',
+			'inv\x001',
+		];
+
+		for (const badId of maliciousIds) {
+			const httpRequest = vi.fn();
+			await expect(
+				node.execute.call(
+					createExecuteContext({
+						httpRequest,
+						params: { resource: 'invoice', operation: 'get', invoiceId: badId },
+					}),
+				),
+				`invoice:get id=${JSON.stringify(badId)}`,
+			).rejects.toBeInstanceOf(NodeOperationError);
+			expect(httpRequest).not.toHaveBeenCalled();
+		}
+
+		// Verify other ID-based resources also block dot-segments before any HTTP call
+		const otherOps: Array<Record<string, unknown>> = [
+			{ resource: 'invoice', operation: 'cancel', invoiceId: '..', reason: 'r' },
+			{ resource: 'invoice', operation: 'confirmPayment', invoiceId: '.', paymentCurrency: 'USDT', paymentNetwork: 'TRC20' },
+			{ resource: 'invoice', operation: 'simulatePayment', invoiceId: '..', stage: 'paid' },
+			{ resource: 'paymentChannel', operation: 'get', paymentChannelId: '..' },
+			{ resource: 'paymentChannel', operation: 'block', paymentChannelId: '../x' },
+			{ resource: 'paymentChannel', operation: 'unblock', paymentChannelId: '.' },
+			{
+				resource: 'paymentChannel',
+				operation: 'simulateDeposit',
+				paymentChannelId: '..',
+				depositAmount: '10',
+				depositCurrency: 'USDT',
+				depositNetwork: 'TRC20',
+			},
+			{ resource: 'paymentChannelDeposit', operation: 'get', depositId: '..' },
+			{ resource: 'refund', operation: 'get', refundId: '..' },
+			{ resource: 'refund', operation: 'simulate', refundId: '.', refundStatus: 'completed' },
+		];
+		for (const params of otherOps) {
+			const httpRequest = vi.fn();
+			await expect(
+				node.execute.call(createExecuteContext({ httpRequest, params })),
+				JSON.stringify(params),
+			).rejects.toBeInstanceOf(NodeOperationError);
+			expect(httpRequest).not.toHaveBeenCalled();
+		}
+
+		// continueOnFail still blocks HTTP and returns an error item
+		const continueHttp = vi.fn();
+		const continueOut = await node.execute.call(
+			createExecuteContext({
+				httpRequest: continueHttp,
+				continueOnFail: true,
+				params: { resource: 'invoice', operation: 'get', invoiceId: '..' },
+			}),
+		);
+		expect(continueHttp).not.toHaveBeenCalled();
+		expect(continueOut[0]?.[0]?.json.error).toMatch(/Invalid Paymos path segment/);
 	});
 });

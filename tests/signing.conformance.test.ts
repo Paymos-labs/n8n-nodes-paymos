@@ -147,12 +147,33 @@ describe('Paymos SDK signing & webhook conformance', () => {
 		expect(signed['X-Request-Timestamp']).toBe(vector.timestamp);
 	});
 
-	it('encodes RFC 3986 reserved characters in path segments and queries', () => {
-		expect(encodePathSegment("inv/1 !'()*")).toBe('inv%2F1%20%21%27%28%29%2A');
+	it('encodes RFC 3986 reserved characters in path segments and queries and rejects traversal/delimiters (R8-A3-02)', () => {
+		expect(encodePathSegment("inv_1!'()*")).toBe('inv_1%21%27%28%29%2A');
+		expect(encodePathSegment('inv_74BPZFhr9qy9Uz2fbRkdJX')).toBe('inv_74BPZFhr9qy9Uz2fbRkdJX');
 		expect(canonicalizeQuery({ a: "x!*'()" })).toBe('?a=x%21%2A%27%28%29');
 		expect(canonicalizeQuery({})).toBe('');
 		expect(() => canonicalizeQuery({ status: [] })).toThrow(TypeError);
 		expect(() => canonicalizeQuery({ project_id: '' })).toThrow(TypeError);
+
+		const badSegments = [
+			'',
+			'.',
+			'..',
+			'inv/1',
+			'../withdrawals',
+			'inv\\1',
+			'inv_1?foo=bar',
+			'inv_1#frag',
+			'inv%2e%2e',
+			'inv 1',
+			'inv\t1',
+			'inv\r\n1',
+			'inv\x001',
+			'inv\x7f1',
+		];
+		for (const bad of badSegments) {
+			expect(() => encodePathSegment(bad), JSON.stringify(bad)).toThrow(TypeError);
+		}
 	});
 
 	it('verifies the rotated multi-v1 webhook vector', () => {
